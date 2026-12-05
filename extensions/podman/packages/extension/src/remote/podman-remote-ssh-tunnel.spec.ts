@@ -17,16 +17,19 @@
  ***********************************************************************/
 
 import { EventEmitter } from 'node:events';
-import { rm } from 'node:fs/promises';
+import * as fs from 'node:fs/promises';
 import { type AddressInfo, createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import * as extensionApi from '@podman-desktop/api';
 import { Client, type ConnectConfig, Server } from 'ssh2';
 import { generatePrivateKey } from 'sshpk';
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 
 import { PodmanRemoteSshTunnel } from './podman-remote-ssh-tunnel';
+
+vi.mock(import('node:fs/promises'), { spy: true });
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -107,8 +110,8 @@ test('should be able to connect', async () => {
   }
 
   // delete file if exists
-  await rm(socketOrNpipePathLocal, { force: true });
-  await rm(socketOrNpipePathRemote, { force: true });
+  await fs.rm(socketOrNpipePathLocal, { force: true });
+  await fs.rm(socketOrNpipePathRemote, { force: true });
 
   let listenReady = false;
 
@@ -166,6 +169,56 @@ test('disconnect should clear pending reconnect timeout', () => {
 
   vi.advanceTimersByTime(30000);
   expect(connectSpy).toHaveBeenCalledTimes(1);
+});
+
+test('rejects an untrusted host key before authenticating', async () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const authenticated = vi.fn();
+  const sshServer = new Server({ hostKeys: [dummyKey] }, client => {
+    client.on('error', () => {});
+    client.on('authentication', authenticated);
+  });
+  await new Promise<void>(resolve => sshServer.listen(0, '127.0.0.1', resolve));
+  const address = sshServer.address() as AddressInfo;
+  const knownKey = generatePrivateKey('ed25519').toPublic().toString('ssh');
+  vi.mocked(fs.access).mockResolvedValue(undefined);
+  vi.mocked(extensionApi.process.exec).mockResolvedValue({
+    command: 'ssh-keygen',
+    stdout: `[server.example]:${address.port} ${knownKey}`,
+    stderr: '',
+  });
+  const tunnel = new TestPodmanRemoteSshTunnel(
+    'server.example',
+    address.port,
+    'foo',
+    dummyKey,
+    '/tmp/remote.sock',
+    '/tmp/local.sock',
+  );
+  // Route the remote hostname to the test server without exempting it from verification.
+  tunnel.getSshConfig().host = '127.0.0.1';
+  try {
+    tunnel.connect();
+
+    await expect(tunnel.isConnected()).resolves.toBe(false);
+    await vi.waitFor(() => expect(log).toHaveBeenCalledWith('SSH connection error:', expect.any(Error)));
+    expect(extensionApi.process.exec).toHaveBeenCalledWith('ssh-keygen', [
+      '-F',
+      `[server.example]:${address.port}`,
+      '-f',
+      expect.stringContaining('known_hosts'),
+    ]);
+    expect(log).toHaveBeenCalledWith(
+      'SSH host key verification failed:',
+      expect.objectContaining({ message: expect.stringContaining('has changed') }),
+    );
+    expect(authenticated).not.toHaveBeenCalled();
+    expect(tunnel.isListening()).toBe(false);
+    expect(tunnel.status()).not.toBe('started');
+  } finally {
+    tunnel.disconnect();
+    await new Promise<void>(resolve => sshServer.close(() => resolve()));
+  }
 });
 
 test('logs safe configuration when either tunnel socket emits an error', () => {
